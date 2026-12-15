@@ -341,7 +341,7 @@ impl Rung {
 
 /// Per-stream bits per pixel per frame the ladder aims for. Sharp desktop
 /// text wants ~0.1; the frame rate is whatever the link pays for at this.
-const QUALITY_BPP: f64 = 0.08;
+pub const QUALITY_BPP: f64 = 0.08;
 /// The frame rate is not given below this before the chroma detail is.
 const AUX_MIN_FPS: u32 = 30;
 /// The absolute frame-rate floor.
@@ -355,6 +355,7 @@ const FPS_STEP: f64 = 0.15;
 /// measured capacity while downward moves wait for confirmed congestion.
 pub struct Ladder {
     rung: Rung,
+    quality_bpp: f64,
     hold_up: Duration,
     below_since: Option<Instant>,
     last_change: Option<Instant>,
@@ -367,12 +368,17 @@ const MAX_HOLD_UP: Duration = Duration::from_secs(300);
 const DOWN_FLOOR_MULT: f64 = 0.9;
 
 impl Ladder {
-    /// Start at `start_fps` with full chroma.
-    pub fn new(start_fps: u32) -> Self {
+    /// Start at `start_fps` with full chroma, aiming for `quality_bpp`.
+    pub fn new(start_fps: u32, quality_bpp: f64) -> Self {
         Self {
             rung: Rung {
                 aux: true,
                 fps: start_fps.max(MIN_FPS),
+            },
+            quality_bpp: if quality_bpp.is_finite() && quality_bpp > 0.0 {
+                quality_bpp
+            } else {
+                QUALITY_BPP
             },
             hold_up: HOLD_UP,
             below_since: None,
@@ -454,13 +460,13 @@ impl Ladder {
             dual,
             can_drop_aux,
             max_fps,
-            band * QUALITY_BPP,
+            band * self.quality_bpp,
         )
         .aux;
         let streams = if dual && aux { 2.0 } else { 1.0 };
         let next = Rung {
             aux,
-            fps: Self::affordable_fps(rate, pixels, streams, QUALITY_BPP)
+            fps: Self::affordable_fps(rate, pixels, streams, self.quality_bpp)
                 .clamp(MIN_FPS.min(max_fps), max_fps),
         };
         let up = next.better_than(&current);
@@ -871,7 +877,7 @@ mod tests {
             Self {
                 link: LinkEstimator::new(),
                 ctl: RateController::new(pixels, streams, max_fps, None),
-                ladder: Ladder::new(30),
+                ladder: Ladder::new(30, QUALITY_BPP),
                 pixels,
                 streams,
                 max_fps,
@@ -1179,10 +1185,17 @@ mod tests {
     }
 
     #[test]
+    fn a_non_positive_quality_bpp_falls_back_to_the_default() {
+        assert_eq!(Ladder::new(30, 0.0).quality_bpp, QUALITY_BPP);
+        assert_eq!(Ladder::new(30, -1.0).quality_bpp, QUALITY_BPP);
+        assert_eq!(Ladder::new(30, 0.16).quality_bpp, 0.16);
+    }
+
+    #[test]
     fn small_rate_changes_do_not_move_the_frame_rate() {
         let pixels = 2560 * 1440;
         let (link, now) = link_at(40e6);
-        let mut ladder = Ladder::new(30);
+        let mut ladder = Ladder::new(30, QUALITY_BPP);
         let first = ladder.consider(now, &link, true, false, pixels, true, true, 240);
         assert!(first.is_some());
         // A few percent more: within FPS_STEP, so even slow start, which
@@ -1200,7 +1213,7 @@ mod tests {
         // restoring it needs: the step stays Single420, at the frame rate
         // the link pays for rather than the headroom's.
         let (link, now) = link_at(12e6);
-        let mut ladder = Ladder::new(30);
+        let mut ladder = Ladder::new(30, QUALITY_BPP);
         ladder.rung = rung(false, 40);
         assert_eq!(
             ladder.consider(now, &link, false, false, 1920 * 1080, true, true, 60),
@@ -1213,7 +1226,7 @@ mod tests {
         // At 11 Mbit/s the quality itself pays for Dual420 at only 28 fps,
         // but 0.9x of it still pays for 30: only the frame rate drops.
         let (link, now) = link_at(11e6);
-        let mut ladder = Ladder::new(30);
+        let mut ladder = Ladder::new(30, QUALITY_BPP);
         ladder.rung = rung(true, 37);
         assert_eq!(
             ladder.consider(now, &link, false, true, 1920 * 1080, true, true, 60),
@@ -1226,7 +1239,7 @@ mod tests {
         // 24.4 Mbit/s is about what the controller's 1080p Dual420 ceiling
         // delivers: no 1.25x headroom on top of it, yet it pays for 60 fps.
         let (link, now) = link_at(24.4e6);
-        let mut ladder = Ladder::new(30);
+        let mut ladder = Ladder::new(30, QUALITY_BPP);
         ladder.rung = rung(true, 53);
         assert_eq!(
             ladder.consider(now, &link, false, false, 1920 * 1080, true, true, 60),
@@ -1237,13 +1250,13 @@ mod tests {
     #[test]
     fn startup_downshift_waits_for_congestion() {
         let (link, now) = link_at(2.5e6);
-        let mut ladder = Ladder::new(30);
+        let mut ladder = Ladder::new(30, QUALITY_BPP);
         let moved = ladder.consider(now, &link, true, false, 2560 * 1440, true, true, 60);
         assert_eq!(moved, None);
         let moved = ladder.consider(now, &link, true, true, 2560 * 1440, true, true, 60);
         assert!(moved.is_some_and(|r| !r.aux), "{moved:?}");
         let (link, now) = link_at(50e6);
-        let mut ladder = Ladder::new(30);
+        let mut ladder = Ladder::new(30, QUALITY_BPP);
         assert_eq!(
             ladder.consider(now, &link, true, false, 1920 * 1080, true, true, 60),
             Some(rung(true, 60))
@@ -1254,7 +1267,7 @@ mod tests {
     fn a_flap_doubles_the_up_hold() {
         let pixels = 2560 * 1440;
         let (link, mut now) = link_at(2.5e6);
-        let mut ladder = Ladder::new(30);
+        let mut ladder = Ladder::new(30, QUALITY_BPP);
         ladder.rung = rung(false, 15);
         // Probe up succeeds after the hold on a briefly-better link...
         let (good, good_now) = link_at(8e6);

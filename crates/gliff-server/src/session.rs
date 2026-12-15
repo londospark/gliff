@@ -45,6 +45,8 @@ pub struct Config {
     pub full_chroma: bool,
     /// What the capture ring is made of; `Shm` implies the CPU tier.
     pub capture: CaptureMode,
+    /// Per-stream bits per pixel the ladder picks the frame rate for.
+    pub quality_bpp: f64,
 }
 
 /// Events from the capture thread.
@@ -145,7 +147,7 @@ where
             features: features(),
         })
         .await?;
-    let ladder = Ladder::new(START_FPS);
+    let ladder = Ladder::new(START_FPS, cfg.quality_bpp);
     let start_fps = ladder.rung().fps(MAX_FPS);
     let fps_cmd = start_fps;
     let on_gpu = matches!(video, VideoTier::Gpu(_));
@@ -2359,6 +2361,7 @@ mod tests {
             video: VideoMode::Cpu,
             full_chroma: false,
             capture: CaptureMode::Auto,
+            quality_bpp: crate::rate::QUALITY_BPP,
         };
         let caps = ClientCaps {
             max_width: 1920,
