@@ -79,9 +79,16 @@ struct Cli {
     capture: Option<String>,
     /// Bits per pixel per frame (per stream) the frame rate is chosen for:
     /// the stream runs at the highest frame rate the link pays for at this
-    /// quality, up to the output's refresh. Higher is sharper and slower.
-    #[arg(long, default_value_t = rate::QUALITY_BPP)]
+    /// quality, up to the 60 fps session ceiling. Higher is sharper and
+    /// slower. An unreadable value falls back to the default.
+    #[arg(long, default_value_t = rate::QUALITY_BPP, value_parser = parse_quality_bpp)]
     quality_bpp: f64,
+}
+
+/// Parse `--quality-bpp`, falling back to the default for text that does not
+/// read as a number, so a typo cannot stop the server starting.
+fn parse_quality_bpp(s: &str) -> Result<f64, String> {
+    Ok(s.parse::<f64>().unwrap_or(rate::QUALITY_BPP))
 }
 
 fn main() -> Result<()> {
@@ -215,5 +222,16 @@ mod tests {
             validate_listen_addresses(&[local[0], "0.0.0.0:9000".parse().unwrap()], false).is_err()
         );
         assert!(validate_listen_addresses(&[], false).is_err());
+    }
+
+    #[test]
+    fn an_unreadable_quality_bpp_falls_back_to_the_default() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["gliff-server", "--quality-bpp", "abc"]).unwrap();
+        assert_eq!(cli.quality_bpp, rate::QUALITY_BPP);
+        let cli = Cli::try_parse_from(["gliff-server", "--quality-bpp", "0.16"]).unwrap();
+        assert_eq!(cli.quality_bpp, 0.16);
+        let cli = Cli::try_parse_from(["gliff-server"]).unwrap();
+        assert_eq!(cli.quality_bpp, rate::QUALITY_BPP);
     }
 }

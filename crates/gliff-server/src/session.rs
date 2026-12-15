@@ -1388,6 +1388,7 @@ impl VideoStart {
             streams,
             MAX_FPS,
             cfg.bitrate,
+            cfg.quality_bpp,
         );
         let settings = encoder_settings(
             stream.0,

@@ -342,6 +342,18 @@ impl Rung {
 /// Per-stream bits per pixel per frame the ladder aims for. Sharp desktop
 /// text wants ~0.1; the frame rate is whatever the link pays for at this.
 pub const QUALITY_BPP: f64 = 0.08;
+
+/// The quality actually used: the requested value when it is a positive,
+/// finite number, else the default. Negative, zero, infinite and NaN all fall
+/// back, so a bad `--quality-bpp` cannot break the ladder or the controller.
+pub fn resolve_quality_bpp(quality_bpp: f64) -> f64 {
+    if quality_bpp.is_finite() && quality_bpp > 0.0 {
+        quality_bpp
+    } else {
+        QUALITY_BPP
+    }
+}
+
 /// The frame rate is not given below this before the chroma detail is.
 const AUX_MIN_FPS: u32 = 30;
 /// The absolute frame-rate floor.
@@ -375,11 +387,7 @@ impl Ladder {
                 aux: true,
                 fps: start_fps.max(MIN_FPS),
             },
-            quality_bpp: if quality_bpp.is_finite() && quality_bpp > 0.0 {
-                quality_bpp
-            } else {
-                QUALITY_BPP
-            },
+            quality_bpp: resolve_quality_bpp(quality_bpp),
             hold_up: HOLD_UP,
             below_since: None,
             last_change: None,
@@ -555,6 +563,9 @@ pub struct RateController {
     /// The most streams this session has encoded, which bounds `max`.
     peak_streams: u32,
     pixels: u64,
+    /// The quality the ladder targets; the controller's ceiling grows with it
+    /// so a higher `--quality-bpp` can still restore full colour.
+    quality_bpp: f64,
 }
 
 pub const MAX_BPP: f64 = 0.1;
@@ -568,7 +579,13 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const CONGESTION_RECENCY: Duration = Duration::from_secs(2);
 
 impl RateController {
-    pub fn new(pixels: u64, streams: u32, max_fps: u32, fixed_cap: Option<u32>) -> Self {
+    pub fn new(
+        pixels: u64,
+        streams: u32,
+        max_fps: u32,
+        fixed_cap: Option<u32>,
+        quality_bpp: f64,
+    ) -> Self {
         let mut ctl = Self {
             min: 0,
             max: 0,
@@ -589,6 +606,7 @@ impl RateController {
             streams: streams.max(1),
             peak_streams: streams.max(1),
             pixels,
+            quality_bpp: resolve_quality_bpp(quality_bpp),
         };
         ctl.set_bounds(pixels, streams, max_fps);
         ctl.target = INITIAL_BPS.clamp(ctl.min, ctl.effective_max());
@@ -602,8 +620,11 @@ impl RateController {
         // Bounded by the most streams the session has used, not the active
         // count: after the ladder drops to Single420 the target must still
         // be able to grow to what restoring the second stream needs, or
-        // full chroma never comes back.
-        self.max = ((pixels as f64 * self.peak_streams as f64 * max_fps as f64 * MAX_BPP) as u64)
+        // full chroma never comes back. The ceiling uses the larger of the
+        // sanity bound and the chosen quality, so `--quality-bpp` above 0.1
+        // is not silently capped.
+        let bpp = MAX_BPP.max(self.quality_bpp);
+        self.max = ((pixels as f64 * self.peak_streams as f64 * max_fps as f64 * bpp) as u64)
             .min(MAX_BITRATE as u64) as u32;
         // The floor must never exceed the ceiling (a tiny stream, or a
         // `--bitrate` cap below the floor), or the clamps panic.
@@ -876,7 +897,7 @@ mod tests {
         fn new(pixels: u64, streams: u32, max_fps: u32) -> Self {
             Self {
                 link: LinkEstimator::new(),
-                ctl: RateController::new(pixels, streams, max_fps, None),
+                ctl: RateController::new(pixels, streams, max_fps, None, QUALITY_BPP),
                 ladder: Ladder::new(30, QUALITY_BPP),
                 pixels,
                 streams,
@@ -1302,7 +1323,7 @@ mod tests {
         // that recovers, the target may only grow to the controller's
         // ceiling, which must still pay for stepping back up to Dual420.
         let pixels = 2560 * 1600;
-        let mut ctl = RateController::new(pixels, 2, 60, None);
+        let mut ctl = RateController::new(pixels, 2, 60, None, QUALITY_BPP);
         ctl.reconfigure(pixels, 1, 60);
         let ceiling = ctl.effective_max() as f64;
         let up = Ladder::select(ceiling, pixels, true, true, 60, 1.25 * QUALITY_BPP);
@@ -1315,10 +1336,37 @@ mod tests {
     }
 
     #[test]
+    fn a_custom_quality_raises_the_controller_ceiling() {
+        // At the default quality a 1080p dual-stream session caps at 0.1 bpp
+        // (~24.9 Mbit/s). A higher --quality-bpp must be able to pay for full
+        // colour again instead of being silently capped at the default.
+        let pixels = 1920 * 1080;
+        let default = RateController::new(pixels, 2, 60, None, QUALITY_BPP);
+        let custom = RateController::new(pixels, 2, 60, None, 0.16);
+        assert!(custom.effective_max() > default.effective_max());
+        // After a drop to Single420 the ceiling still buys back Dual420 at
+        // the chosen quality (1.25x headroom at 30 fps needs ~29.3 Mbit/s).
+        let mut ctl = RateController::new(pixels, 2, 60, None, 0.16);
+        ctl.reconfigure(pixels, 1, 60);
+        let up = Ladder::select(
+            ctl.effective_max() as f64,
+            pixels,
+            true,
+            true,
+            60,
+            1.25 * 0.16,
+        );
+        assert!(
+            up.aux,
+            "the custom-quality ceiling cannot buy back Dual420: {up:?}"
+        );
+    }
+
+    #[test]
     fn a_tiny_fixed_cap_never_panics() {
         // --bitrate below the computed floor, at construction and across a
         // reconfigure to a large stream (where the floor rises).
-        let mut ctl = RateController::new(640 * 360, 1, 30, Some(50_000));
+        let mut ctl = RateController::new(640 * 360, 1, 30, Some(50_000), QUALITY_BPP);
         assert!(ctl.target() > 0);
         ctl.reconfigure(3840 * 2160, 2, 60);
         assert!(ctl.target() <= 50_000.max(ctl.min));
@@ -1376,7 +1424,7 @@ mod tests {
 
     #[test]
     fn reconfigure_keeps_the_rate() {
-        let mut ctl = RateController::new(1920 * 1080, 2, 60, None);
+        let mut ctl = RateController::new(1920 * 1080, 2, 60, None, QUALITY_BPP);
         let before = ctl.target();
         ctl.reconfigure(1280 * 720, 1, 15);
         assert_eq!(ctl.target(), before.clamp(ctl.min, ctl.effective_max()));
