@@ -596,8 +596,14 @@ impl RateController {
         // Bounded by the most streams the session has used, not the active
         // count: after the ladder drops to Single420 the target must still
         // be able to grow to what restoring the second stream needs, or
-        // full chroma never comes back.
-        self.max = ((pixels as f64 * self.peak_streams as f64 * max_fps as f64 * MAX_BPP) as u64)
+        // full chroma never comes back. The frame-rate factor is held at the
+        // restore floor, so a low `--max-fps` cap does not starve the step-up:
+        // restoring full chroma costs 1.25x the quality (the step-up band) and
+        // `affordable_fps` discounts the measured rate by 0.85.
+        let restore_fps =
+            (AUX_MIN_FPS as f64 * 1.25 * QUALITY_BPP / (0.85 * MAX_BPP)).ceil() as u32;
+        let fps = max_fps.max(restore_fps);
+        self.max = ((pixels as f64 * self.peak_streams as f64 * fps as f64 * MAX_BPP) as u64)
             .min(MAX_BITRATE as u64) as u32;
         // The floor must never exceed the ceiling (a tiny stream, or a
         // `--bitrate` cap below the floor), or the clamps panic.
@@ -1299,6 +1305,23 @@ mod tests {
         );
         // The per-stream bitrate still divides by the active streams.
         assert_eq!(ctl.stream_bitrate(), ctl.target());
+    }
+
+    #[test]
+    fn full_chroma_can_return_at_a_low_fps_cap() {
+        // A --max-fps 30 session drops to Single420 on a slow link. The
+        // ceiling must still reach the 1.25x/0.85 headroom that restores the
+        // second stream, which at 1080p needs ~14.6 Mbit/s — above the
+        // ~12.4 Mbit/s a 30 fps, 0.1 bpp ceiling would otherwise allow.
+        let pixels = 1920 * 1080;
+        let mut ctl = RateController::new(pixels, 2, 30, None);
+        ctl.reconfigure(pixels, 1, 30);
+        let ceiling = ctl.effective_max() as f64;
+        let up = Ladder::select(ceiling, pixels, true, true, 30, 1.25 * QUALITY_BPP);
+        assert!(
+            up.aux,
+            "the low-cap ceiling cannot buy back Dual420: {up:?}"
+        );
     }
 
     #[test]
