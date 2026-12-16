@@ -2673,7 +2673,9 @@ mod tests {
 
     #[test]
     fn a_named_output_is_claimed_against_a_second_client() {
-        let dir = std::env::temp_dir().join(format!("gliff-claim-{}", std::process::id()));
+        // Its own directory, not the one `each_session_claims_the_lowest_name_no_one_holds`
+        // uses: tests run in parallel and that test removes its directory.
+        let dir = std::env::temp_dir().join(format!("gliff-named-claim-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let first = claim_named_output(&dir, "sig", "work").expect("first claim");
         assert!(
